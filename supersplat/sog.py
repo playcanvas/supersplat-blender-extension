@@ -1,15 +1,19 @@
 """Decode SuperSplat scenes (SOG and SSOG), and stream the ZIPs SuperSplat prepares for download.
 
-SOG is a `meta.json` (version 2) plus lossless WebP textures, one texel per
-splat in row-major order:
+SOG is a `meta.json` (version 2 or 3) plus lossless WebP textures, one texel
+per splat in row-major order:
 
     means_l, means_u  16-bit position per axis (low byte, high byte), lerped
                       between means.mins/maxs, then n -> sign(n) * (exp|n| - 1)
-    quats             smallest-three quaternion: RGB are the other components
+    quats             v2: smallest-three quaternion: RGB are the other components
                       scaled by sqrt(2); A is 252 + the index (w, x, y, z) of the
-                      largest component, which is rebuilt as positive
+                      largest component, which is rebuilt as positive.
+                      v3: exp map in RGB, p = (b - 128) / 127 per axis; the
+                      quaternion is (cos(pi/2 |p|), sin(pi/2 |p|) p / |p|)
     scales            RGB index scales.codebook (log scale)
-    sh0               RGB index sh0.codebook (f_dc); A is sigmoid(opacity) * 255
+    sh0               RGB index sh0.codebook (f_dc); A is the opacity:
+                      v2: A / 255; v3: (A / 204)^2, which may exceed 1 and is
+                      clamped to 1 here, as splat-transform's logit PLY does
     shN_labels        RG is a 16-bit index into the SH palette
     shN_centroids     the palette: 64 entries per row, each `coefficients`
                       texels wide; RGB of texel k index shN.codebook
@@ -21,7 +25,8 @@ when present, names a separate SOG for the far background.
 
 Output columns use Blender's Gaussian splat attribute layout (see ply.py), so a
 decoded scene matches Blender's import of the same scene converted to PLY by
-splat-transform. Legacy (version 1) SOG files are not supported.
+splat-transform. Legacy (version 1) SOG files are not supported. Version 3
+`blind` textures (extra per-splat data) are ignored.
 """
 
 from __future__ import annotations
@@ -58,6 +63,7 @@ _READ_CHUNK = 1024 * 1024
 ImageReader = Callable[[Path], np.ndarray]
 
 _QUAT_OTHERS = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
+SUPPORTED_SOG_VERSIONS = (2, 3)
 _PALETTE_ROW = 64
 
 
@@ -134,8 +140,12 @@ def _check_sog(meta: dict[str, Any], name: str) -> None:
     version = meta.get("version")
     if version is None:
         raise DecodeError(f"{name} is a legacy (version 1) SOG, which is not supported.")
-    if version != 2:
-        raise DecodeError(f"{name} has unsupported SOG version {version!r}.")
+    if version not in SUPPORTED_SOG_VERSIONS:
+        supported = " and ".join(str(v) for v in SUPPORTED_SOG_VERSIONS)
+        raise DecodeError(
+            f"{name} is SOG version {version!r}; this version of the extension reads versions {supported}. "
+            "Update the SuperSplat extension."
+        )
     count = meta.get("count")
     if not isinstance(count, int) or count < 0:
         raise DecodeError(f"{name} has an invalid splat count: {count!r}")
@@ -259,6 +269,41 @@ def _codebook(meta: dict[str, Any], section: str) -> np.ndarray:
     return codebook
 
 
+_V2_OPACITY = (np.arange(256) / 255).astype(np.float32)
+# splat-transform's decodeOpacityByte, clamped to Blender's 0..1 opacity.
+_V3_OPACITY = np.minimum((np.arange(256) / 204.0) ** 2, 1.0).astype(np.float32)
+
+
+def _smallest_three_rotation(quats: np.ndarray) -> np.ndarray:
+    """SOG v2 rotations (w, x, y, z)."""
+    count = len(quats)
+    largest = quats[:, 3].astype(np.int64) - 252
+    valid = (largest >= 0) & (largest <= 3)
+    largest[~valid] = 0
+    others = (quats[:, :3].astype(np.float32) * np.float32(2 / 255) - 1) * np.float32(math.sqrt(0.5))
+    rotation = np.zeros((count, 4), dtype=np.float32)
+    index = np.arange(count)[:, None]
+    rotation[index, _QUAT_OTHERS[largest]] = others
+    rotation[index[:, 0], largest] = np.sqrt(np.maximum(0.0, 1.0 - np.sum(others * others, axis=1)))
+    rotation[~valid] = (1.0, 0.0, 0.0, 0.0)
+    rotation /= np.linalg.norm(rotation, axis=1, keepdims=True)
+    return rotation
+
+
+def _expmap_rotation(quats: np.ndarray) -> np.ndarray:
+    """SOG v3 rotations (w, x, y, z): splat-transform's decodeQuatExpMap."""
+    p = (quats[:, :3].astype(np.float64) - 128.0) / 127.0
+    r = np.linalg.norm(p, axis=1)
+    half = (math.pi / 2) * r
+    # sin(pi/2 r) / r -> pi/2 as r -> 0.
+    k = np.where(r > 1e-12, np.sin(half) / np.where(r > 1e-12, r, 1.0), math.pi / 2)
+    rotation = np.empty((len(quats), 4), dtype=np.float64)
+    rotation[:, 0] = np.cos(half)
+    rotation[:, 1:] = p * k[:, None]
+    rotation /= np.linalg.norm(rotation, axis=1, keepdims=True)
+    return rotation.astype(np.float32)
+
+
 def _decode_into(
     columns: _Columns, start: int, meta_path: Path, meta: dict[str, Any], read_image: ImageReader
 ) -> None:
@@ -279,24 +324,15 @@ def _decode_into(
     n = mins + span * ((low | (high << 8)) / 65535.0)
     columns.position[rows] = np.sign(n) * (np.exp(np.abs(n)) - 1.0)
 
+    v3 = meta["version"] == 3
     quats = texels()
-    largest = quats[:, 3].astype(np.int64) - 252
-    valid = (largest >= 0) & (largest <= 3)
-    largest[~valid] = 0
-    others = (quats[:, :3].astype(np.float32) * np.float32(2 / 255) - 1) * np.float32(math.sqrt(0.5))
-    rotation = np.zeros((count, 4), dtype=np.float32)
-    index = np.arange(count)[:, None]
-    rotation[index, _QUAT_OTHERS[largest]] = others
-    rotation[index[:, 0], largest] = np.sqrt(np.maximum(0.0, 1.0 - np.sum(others * others, axis=1)))
-    rotation[~valid] = (1.0, 0.0, 0.0, 0.0)
-    rotation /= np.linalg.norm(rotation, axis=1, keepdims=True)
-    columns.rotation[rows] = rotation
+    columns.rotation[rows] = _expmap_rotation(quats) if v3 else _smallest_three_rotation(quats)
 
     columns.scale[rows] = np.exp(_codebook(meta, "scales"))[texels()[:, :3]]
 
     sh0 = texels()
     columns.base[rows, :3] = _codebook(meta, "sh0")[sh0[:, :3]]
-    columns.base[rows, 3] = sh0[:, 3] / np.float32(255)
+    columns.base[rows, 3] = (_V3_OPACITY if v3 else _V2_OPACITY)[sh0[:, 3]]
 
     coefficients = len(columns.sh)
     if not coefficients:

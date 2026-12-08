@@ -2,6 +2,17 @@
 
 All notable changes to this extension are listed here.
 
+## Unreleased
+
+### Fixed
+
+- Import scenes made with splat-transform 3.x
+  ([#1](https://github.com/playcanvas/supersplat-blender-extension/issues/1)): read SOG version 3
+  (exp-map rotations, square-root opacity byte) and PLYs that store `opacity_linear` instead of
+  the `opacity` logit. Opacity above 1 is clamped to 1.
+- Name the supported SOG versions when a scene uses a newer one, and list a PLY's properties when it
+  cannot be read.
+
 ## 0.1.0
 
 First release. Requires Blender 5.3 or later.

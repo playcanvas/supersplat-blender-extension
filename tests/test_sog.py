@@ -103,8 +103,8 @@ class ManifestValidationTests(unittest.TestCase):
         self.edit(meta, lambda m: m.pop("version"))
         with self.assertRaisesRegex(DecodeError, "legacy"):
             sog.decode_sog(meta)
-        self.edit(meta, lambda m: m.update(version=3))
-        with self.assertRaisesRegex(DecodeError, "unsupported SOG version 3"):
+        self.edit(meta, lambda m: m.update(version=4))
+        with self.assertRaisesRegex(DecodeError, "SOG version 4; .* reads versions 2 and 3. Update"):
             sog.decode_sog(meta)
 
     def test_unsafe_file_names_are_rejected(self) -> None:
@@ -158,7 +158,7 @@ def synthetic_sog(directory: Path, textures: dict[str, np.ndarray], **meta: obje
     base.update(meta)
     path = directory / "meta.json"
     path.write_text(json.dumps(base))
-    zeros = np.zeros((1, 2, 4), dtype=np.uint8)
+    zeros = np.zeros((1, base["count"], 4), dtype=np.uint8)
     return path, lambda texture: textures.get(texture.name, zeros)
 
 
@@ -173,6 +173,24 @@ class TexelTests(unittest.TestCase):
         path, reader = synthetic_sog(self.directory, {"quats": quats})
         rotation = np.asarray(sog.decode_sog(path, reader).rotation).reshape(2, 4)
         np.testing.assert_allclose(rotation, [[0, 0, 1, 0], [1, 0, 0, 0]], atol=4e-3)
+
+    def test_v3_exp_map_quaternions(self) -> None:
+        # p = (b - 128) / 127; 128 is the identity, 255 on one axis is a half turn (|p| = 1).
+        quats = np.array([[[128, 128, 128, 255], [128, 128, 255, 255], [192, 128, 128, 255]]], dtype=np.uint8)
+        path, reader = synthetic_sog(self.directory, {"quats": quats}, version=3, count=3)
+        rotation = np.asarray(sog.decode_sog(path, reader).rotation).reshape(3, 4)
+        half = np.pi / 2 * 64 / 127
+        np.testing.assert_allclose(
+            rotation, [[1, 0, 0, 0], [0, 0, 0, 1], [np.cos(half), np.sin(half), 0, 0]], atol=1e-6
+        )
+
+    def test_v3_opacity_byte(self) -> None:
+        # splat-transform's decodeOpacityByte: (b / 204)^2; above 1 is clamped.
+        sh0 = np.array([[[0, 0, 0, 102], [0, 0, 0, 204], [0, 0, 0, 255]]], dtype=np.uint8)
+        quats = np.full((1, 3, 4), 128, dtype=np.uint8)
+        path, reader = synthetic_sog(self.directory, {"sh0": sh0, "quats": quats}, version=3, count=3)
+        alpha = np.asarray(sog.decode_sog(path, reader).base).reshape(3, 4)[:, 3]
+        np.testing.assert_allclose(alpha, [0.25, 1.0, 1.0], rtol=1e-6)
 
     def test_opacity_scale_and_colour(self) -> None:
         scales = np.array([[[1, 2, 3, 255], [0, 0, 0, 255]]], dtype=np.uint8)
