@@ -11,7 +11,9 @@ and these point attributes:
 
 The writer applies the inverse mapping, so an imported PLY round-trips (up to
 float32 precision and the opacity clamp below). The reader applies the same
-mapping as Blender's importer, off the main thread.
+mapping as Blender's importer, off the main thread. It also reads "linear" PLYs
+from splat-transform 3.x, which store true opacity as `opacity_linear` in place
+of the `opacity` logit; values above 1 are clamped to 1.
 """
 
 from __future__ import annotations
@@ -163,6 +165,7 @@ _PLY_TYPES = {
 _PLY_FORMATS = {"binary_little_endian": "<", "binary_big_endian": ">"}
 _MAX_HEADER_BYTES = 64 * 1024
 _REQUIRED_PROPERTIES = property_names(0)
+OPACITY_LINEAR = "opacity_linear"
 
 
 def _ply_layout(path: Path) -> tuple[int, int, np.dtype]:
@@ -221,9 +224,14 @@ def read_3dgs_ply(
     path = Path(path)
     count, offset, dtype = _ply_layout(path)
     names = dtype.names or ()
-    missing = [name for name in _REQUIRED_PROPERTIES if name not in names]
+    linear_opacity = "opacity" not in names and OPACITY_LINEAR in names
+    required = [name for name in _REQUIRED_PROPERTIES if not (linear_opacity and name == "opacity")]
+    missing = [name for name in required if name not in names]
     if missing:
-        raise DecodeError(f"{path.name} is not a Gaussian splat PLY; it lacks {', '.join(missing)}.")
+        raise DecodeError(
+            f"{path.name} is not a Gaussian splat PLY this extension can read; it lacks {', '.join(missing)} "
+            f"(it has {', '.join(names[:12])}{', ...' if len(names) > 12 else ''})."
+        )
     if count <= 0:
         raise DecodeError(f"{path.name} contains no splats.")
     if path.stat().st_size < offset + count * dtype.itemsize:
@@ -254,7 +262,10 @@ def read_3dgs_ply(
                 position[chunk, axis] = field(name)
             for channel in range(3):
                 base[chunk, channel] = field(f"f_dc_{channel}")
-            base[chunk, 3] = 1.0 / (1.0 + np.exp(-field("opacity")))
+            if linear_opacity:
+                base[chunk, 3] = np.clip(field(OPACITY_LINEAR), 0.0, 1.0)
+            else:
+                base[chunk, 3] = 1.0 / (1.0 + np.exp(-field("opacity")))
             for axis in range(3):
                 scale[chunk, axis] = np.exp(field(f"scale_{axis}"))
             quaternion = np.stack([field(f"rot_{axis}") for axis in range(4)], axis=1)

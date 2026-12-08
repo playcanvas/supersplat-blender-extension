@@ -174,6 +174,17 @@ class PlyReaderTests(unittest.TestCase):
                 with self.assertRaisesRegex(DecodeError, message):
                     ply.read_3dgs_ply(self.path)
 
+    def test_reads_linear_opacity(self) -> None:
+        # splat-transform 3.x "linear" PLYs store true opacity, which may exceed 1, as opacity_linear.
+        rows = raw_rows(3, 0)
+        names = [("opacity_linear" if name == "opacity" else name) for name in property_names(0)]
+        for row, linear in zip(rows, (0.25, 1.0, 1.5)):
+            row["opacity_linear"] = linear
+        body = numpy.array([tuple(row[name] for name in names) for row in rows], dtype="<f4").tobytes()
+        header = ["format binary_little_endian 1.0", "element vertex 3"] + [f"property float {n}" for n in names]
+        splats = ply.read_3dgs_ply(self.write(header, body))
+        numpy.testing.assert_allclose(numpy.asarray(splats.base).reshape(3, 4)[:, 3], [0.25, 1.0, 1.0])
+
     def test_truncated_file(self) -> None:
         self.path.write_bytes(ply_header(10, 0) + b"\x00" * 100)
         with self.assertRaisesRegex(DecodeError, "truncated"):
